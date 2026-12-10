@@ -118,26 +118,14 @@
             color: white;
         }
 
-        .btn-connect:hover:not(:disabled) {
-            box-shadow: 0 10px 30px rgba(102, 126, 234, 0.4);
-        }
-
         .btn-on {
             background: linear-gradient(135deg, #11998e 0%, #38ef7d 100%);
             color: white;
         }
 
-        .btn-on:hover:not(:disabled) {
-            box-shadow: 0 10px 30px rgba(56, 239, 125, 0.4);
-        }
-
         .btn-off {
             background: linear-gradient(135deg, #eb3349 0%, #f45c43 100%);
             color: white;
-        }
-
-        .btn-off:hover:not(:disabled) {
-            box-shadow: 0 10px 30px rgba(244, 92, 67, 0.4);
         }
 
         .log {
@@ -153,11 +141,6 @@
             color: #888;
         }
 
-        .log-entry {
-            padding: 3px 0;
-            border-bottom: 1px solid rgba(255,255,255,0.05);
-        }
-
         .error {
             margin-top: 20px;
             padding: 15px;
@@ -165,6 +148,12 @@
             border-radius: 10px;
             color: #e74c3c;
             font-size: 0.9rem;
+        }
+
+        .api-info {
+            margin-top: 20px;
+            font-size: 0.75rem;
+            color: #666;
         }
     </style>
 </head>
@@ -176,9 +165,7 @@
             Rozlaczony
         </div>
 
-        <div id="led" class="led-indicator off">
-            <span id="ledIcon"></span>
-        </div>
+        <div id="led" class="led-indicator off"></div>
 
         <div class="buttons">
             <button id="connectBtn" class="btn-connect">Polacz</button>
@@ -189,12 +176,12 @@
         <div id="error" class="error" style="display: none;"></div>
 
         <div id="log" class="log"></div>
+
+        <div class="api-info" id="apiInfo"></div>
     </div>
 
     <script>
-        let port = null;
-        let reader = null;
-        let writer = null;
+        let device = null;
         let ledState = false;
 
         const statusEl = document.getElementById('status');
@@ -204,13 +191,18 @@
         const offBtn = document.getElementById('offBtn');
         const errorEl = document.getElementById('error');
         const logEl = document.getElementById('log');
+        const apiInfo = document.getElementById('apiInfo');
+
+        // Check available APIs
+        const hasWebHID = 'hid' in navigator;
+        const hasWebUSB = 'usb' in navigator;
+        apiInfo.textContent = `WebHID: ${hasWebHID ? 'OK' : 'NO'} | WebUSB: ${hasWebUSB ? 'OK' : 'NO'}`;
 
         function log(msg) {
             const entry = document.createElement('div');
-            entry.className = 'log-entry';
             entry.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
             logEl.insertBefore(entry, logEl.firstChild);
-            if (logEl.children.length > 20) {
+            if (logEl.children.length > 15) {
                 logEl.removeChild(logEl.lastChild);
             }
         }
@@ -243,116 +235,149 @@
             }
         }
 
-        async function connect() {
+        // WebHID implementation
+        async function connectHID() {
             try {
-                if (!('serial' in navigator)) {
-                    showError('Web Serial API nie jest wspierane. Uzyj Chrome/Edge.');
-                    return;
+                const devices = await navigator.hid.requestDevice({
+                    filters: [
+                        { vendorId: 0x1EAF }, // Maple/STM32duino
+                        { vendorId: 0x0483 }, // STMicroelectronics
+                        { usagePage: 0xFF00 } // Vendor defined
+                    ]
+                });
+
+                if (devices.length === 0) {
+                    log('Nie wybrano urzadzenia');
+                    return false;
                 }
 
-                port = await navigator.serial.requestPort();
-                await port.open({ baudRate: 115200 });
+                device = devices[0];
+                await device.open();
 
-                const textEncoder = new TextEncoderStream();
-                textEncoder.readable.pipeTo(port.writable);
-                writer = textEncoder.writable.getWriter();
+                device.addEventListener('inputreport', (event) => {
+                    const data = new Uint8Array(event.data.buffer);
+                    log(`RX: ${Array.from(data).map(b => b.toString(16).padStart(2, '0')).join(' ')}`);
+                    if (data[1] === 0xAA) {
+                        updateLedUI(data[0] === 1);
+                    }
+                });
 
-                const textDecoder = new TextDecoderStream();
-                port.readable.pipeTo(textDecoder.writable);
-                reader = textDecoder.readable.getReader();
-
-                updateConnectionUI(true);
-                log('Polaczono z STM32');
-
-                // Sprawdz stan LED
-                await sendCommand('?');
-
-                // Czytaj odpowiedzi
-                readLoop();
-
+                log(`HID: ${device.productName}`);
+                return true;
             } catch (err) {
-                log('Blad: ' + err.message);
-                if (err.name !== 'NotFoundError') {
-                    showError('Blad polaczenia: ' + err.message);
+                log('HID error: ' + err.message);
+                return false;
+            }
+        }
+
+        async function sendHID(cmd) {
+            if (!device || !device.opened) return;
+            try {
+                const data = new Uint8Array([cmd, 0x00]);
+                await device.sendReport(0, data);
+                log(`TX: ${cmd === 1 ? 'ON' : 'OFF'}`);
+            } catch (err) {
+                log('Send error: ' + err.message);
+            }
+        }
+
+        // WebUSB implementation (fallback)
+        async function connectUSB() {
+            try {
+                device = await navigator.usb.requestDevice({
+                    filters: [
+                        { vendorId: 0x1EAF },
+                        { vendorId: 0x0483 }
+                    ]
+                });
+
+                await device.open();
+
+                if (device.configuration === null) {
+                    await device.selectConfiguration(1);
                 }
+
+                const iface = device.configuration.interfaces[0];
+                await device.claimInterface(iface.interfaceNumber);
+
+                log(`USB: ${device.productName}`);
+                return true;
+            } catch (err) {
+                log('USB error: ' + err.message);
+                return false;
+            }
+        }
+
+        async function sendUSB(cmd) {
+            if (!device) return;
+            try {
+                const data = new Uint8Array([cmd, 0x00]);
+                await device.transferOut(1, data);
+                log(`TX: ${cmd === 1 ? 'ON' : 'OFF'}`);
+
+                const result = await device.transferIn(1, 2);
+                const response = new Uint8Array(result.data.buffer);
+                updateLedUI(response[0] === 1);
+            } catch (err) {
+                log('Send error: ' + err.message);
+            }
+        }
+
+        async function connect() {
+            let connected = false;
+
+            if (hasWebHID) {
+                log('Trying WebHID...');
+                connected = await connectHID();
+            }
+
+            if (!connected && hasWebUSB) {
+                log('Trying WebUSB...');
+                connected = await connectUSB();
+            }
+
+            if (connected) {
+                updateConnectionUI(true);
+            } else {
+                showError('Nie udalo sie polaczyc. Sprawdz czy STM32 jest podlaczony.');
             }
         }
 
         async function disconnect() {
             try {
-                if (reader) {
-                    await reader.cancel();
-                    reader = null;
-                }
-                if (writer) {
-                    await writer.close();
-                    writer = null;
-                }
-                if (port) {
-                    await port.close();
-                    port = null;
+                if (device) {
+                    if (device.close) await device.close();
+                    device = null;
                 }
                 updateConnectionUI(false);
                 log('Rozlaczono');
             } catch (err) {
-                log('Blad rozlaczania: ' + err.message);
-            }
-        }
-
-        async function readLoop() {
-            try {
-                while (true) {
-                    const { value, done } = await reader.read();
-                    if (done) break;
-
-                    const lines = value.split('\n');
-                    for (const line of lines) {
-                        const trimmed = line.trim();
-                        if (trimmed) {
-                            log('RX: ' + trimmed);
-
-                            if (trimmed === 'LED:ON') {
-                                updateLedUI(true);
-                            } else if (trimmed === 'LED:OFF') {
-                                updateLedUI(false);
-                            }
-                        }
-                    }
-                }
-            } catch (err) {
-                if (err.name !== 'NetworkError') {
-                    log('Blad odczytu: ' + err.message);
-                }
-                updateConnectionUI(false);
+                log('Disconnect error: ' + err.message);
             }
         }
 
         async function sendCommand(cmd) {
-            if (!writer) return;
-            try {
-                await writer.write(cmd);
-                log('TX: ' + cmd);
-            } catch (err) {
-                log('Blad wysylania: ' + err.message);
+            if (hasWebHID && device && device.opened !== undefined) {
+                await sendHID(cmd);
+            } else if (device) {
+                await sendUSB(cmd);
             }
         }
 
         connectBtn.addEventListener('click', async () => {
-            if (port) {
+            if (device) {
                 await disconnect();
             } else {
                 await connect();
             }
         });
 
-        onBtn.addEventListener('click', () => sendCommand('1'));
-        offBtn.addEventListener('click', () => sendCommand('0'));
+        onBtn.addEventListener('click', () => sendCommand(1));
+        offBtn.addEventListener('click', () => sendCommand(0));
 
         // Service Worker
         if ('serviceWorker' in navigator) {
-            navigator.serviceWorker.register('sw.js')
-                .then(() => log('PWA gotowa'))
-                .catch(err => log('SW error: ' + err));
+            navigator.serviceWorker.register('sw.js').catch(() => {});
         }
     </script>
 </body>
