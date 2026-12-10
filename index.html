@@ -256,7 +256,7 @@
 
                 device.addEventListener('inputreport', (event) => {
                     const data = new Uint8Array(event.data.buffer);
-                    log(`RX: ${Array.from(data).map(b => b.toString(16).padStart(2, '0')).join(' ')}`);
+                    log(`RX: state=${data[0]} ack=${data[1].toString(16)}`);
                     if (data[1] === 0xAA) {
                         updateLedUI(data[0] === 1);
                     }
@@ -273,9 +273,10 @@
         async function sendHID(cmd) {
             if (!device || !device.opened) return;
             try {
-                const data = new Uint8Array([cmd, 0x00]);
+                const data = new Uint8Array(64);
+                data[0] = cmd;
                 await device.sendReport(0, data);
-                log(`TX: ${cmd === 1 ? 'ON' : 'OFF'}`);
+                log(`TX: ${cmd === 1 ? 'ON' : cmd === 0 ? 'OFF' : 'TOGGLE'}`);
             } catch (err) {
                 log('Send error: ' + err.message);
             }
