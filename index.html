@@ -239,11 +239,7 @@
         async function connectHID() {
             try {
                 const devices = await navigator.hid.requestDevice({
-                    filters: [
-                        { vendorId: 0x1EAF }, // Maple/STM32duino
-                        { vendorId: 0x0483 }, // STMicroelectronics
-                        { usagePage: 0xFF00 } // Vendor defined
-                    ]
+                    filters: [] // Show all HID devices
                 });
 
                 if (devices.length === 0) {
